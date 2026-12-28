@@ -1,2 +1,6 @@
 total_n,large_residual_n,high_leverage_n,high_cooks_n,max_cooks_d
+<<<<<<< HEAD
 9052,109,522,145,0.08425026189870552
+=======
+9052,109,522,145,0.08425026189870596
+>>>>>>> ae56ab1c9e73a6b0651f6eaa9a6554b2a4608824
