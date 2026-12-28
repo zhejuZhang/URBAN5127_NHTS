@@ -9,6 +9,88 @@ date: "2026-10-15"
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
+# Introduction
+
+Residential Population Density & Mean Trip Distance among Adult Travellers
+
+找2-3篇参考文献
+
+
+We first select the variables we will use in the analysis. The following variables are used:
+
+Table 1: Variable names and definitions
+
+
+
+# Dataset and Variables
+We first select the variables we will use in the analysis. The following variables are used:
+
+Table 1: Variable Names and Definitions
+
+
+
+Table 1: Variable Names and Definitions
+
+| Variable                       | R Variable            | Description                                                  | Model  |
+| ------------------------------ | --------------------- | ------------------------------------------------------------ | ------ |
+| Mean trip distance             | `mean_trip_miles`     | Mean distance per recorded trip for each adult traveller (miles) | M0–M3  |
+| Residential population density | `density_band`        | Eight census tract population density categories             | M1、M2 |
+| Aggregated population density  | `density_4`           | Four aggregated population density categories                | M3     |
+| Age                            | `age_c`               | Age centred around the sample mean                           | M0–M3  |
+| Age squared                    | `I(age_c^2)`          | Squared centred age to capture nonlinear associations        | M0–M3  |
+| Employment status              | `worker`              | Whether the respondent is a worker                           | M0–M3  |
+| Household size                 | `hh_size`             | Number of household members                                  | M0–M3  |
+| Survey day                     | `day_of_week`         | Day of the week on which travel was recorded                 | M0–M3  |
+| Household vehicle ownership    | `car_group`           | Zero, one, or two or more household vehicles                 | M2、M3 |
+| Density × vehicle ownership    | `density_4:car_group` | Interaction between residential population density and household vehicle ownership | M3     |
+
+需要特别注意：density_4:car_group 是回归公式中的交互项，并不要求在数据框里事先创建一个同名的原始数据列。
+
+除了 Table 1，建议增加一段专门介绍 M3 变量处理的文字。
+
+For the main regression analysis, residential population density was represented by eight categories based on census tract population density. To investigate whether the association between residential population density and mean trip distance varied by household vehicle ownership, an additional interaction model (M3) was estimated.
+
+For this model, the original eight population density categories were aggregated into four groups: below 500, 500–1,999, 2,000–9,999, and 10,000 or more persons per square mile. Household vehicle ownership was classified into three categories: zero, one, and two or more vehicles. This aggregation was adopted to reduce problems associated with sparsely populated combinations of density and vehicle ownership categories.
+
+注意：
+
+### 关于 M3 的结果，还有一点需要注意
+
+你此前完成的 M3 与对应四档无交互模型的联合检验结果为：
+
+- F ≈ 1.065
+- p ≈ 0.381
+
+因此，在该传统 F 检验下，没有充分统计证据表明增加密度与车辆拥有量的交互项改善了模型拟合。
+
+这不意味着应该删除 M3。你完全可以将它作为扩展分析进行报告，说明为何尝试交互模型、如何构建变量，以及检验未发现明确的交互证据。
+
+所以，最终论文的 Data 章节应当介绍 M0–M3 的所有变量，包括 `density_band`、`density_4`、`car_group` 和它们在 M3 中的交互关系；而 Regression Analysis 章节再分别报告四个模型的估计结果。
+
+
+# Descriptive Statistics
+
+
+
+# Bivariate Analysis
+
+
+
+# Reflective Statement
+
+
+
+# Referenceness
+
+ 
+
+
+
+
+
+
+
+
 ## R Markdown
 
 This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
