@@ -1,0 +1,355 @@
+---
+title: "Residential population density and mean trip distance among adult travellers in the United States"
+author: "3281675Z"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+---
+
+
+## Reproducibility
+URBAN5127 — Analysing Quantitative Data. This R Markdown translates the executed Python notebook into R using lme4, sandwich and tidyverse. Place the three required CSV files alongside this document or in data/raw; install the packages listed in the setup chunk and knit to HTML. Numerical interpretations below refer to the original Python run and must be checked against the newly generated R results. The R version has not been executed in this environment. Default bootstrap draws: 999.
+
+## 1. Introduction, questions and hypotheses
+
+Population density is a central characteristic of urban form. Denser neighbourhoods may reduce travel distances through greater proximity to destinations and opportunities for walking or public transport. However, density is not the only feature influencing travel behaviour. Cervero and Kockelman (1997) distinguish density, diversity and design; Ewing and Cervero (2010) find that built-environment associations vary across travel outcomes and that density alone has limited explanatory power after other characteristics are considered. Stevens (2017) similarly cautions against expecting large reductions in driving from compact development alone. These studies motivate an investigation of residential density alongside individual and household characteristics, rather than treating density as a causal treatment.
+
+**Research question:** How is residential population density associated with mean distance per recorded trip among adult travellers in the 2022 US NHTS, after accounting for demographic characteristics, survey day, household size and household vehicle ownership?
+
+- **H1:** Higher residential population density is associated with shorter typical individual mean trip distance, even after adjustment for observed covariates. The density factor is tested jointly; category contrasts are compared against D1.
+- **H2:** Household vehicle ownership is associated with the outcome after adjustment for density and covariates. The density estimates may change when vehicle ownership is included.
+- **H3:** The density association differs across vehicle ownership groups (a density × vehicle interaction). Test this jointly rather than selecting isolated significant interaction coefficients.
+
+The research is cross-sectional and associational. Residential self-selection, job accessibility, household income, other built-environment characteristics, and travel preferences may confound the estimates. The data describe *travellers*, not all adults. They do not measure total daily mileage or a person's long-run average travel distance.
+
+
+
+```{r step-2}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE, fig.width=8, fig.height=5)
+# install.packages(c("tidyverse","lme4","sandwich","lmtest","knitr","digest","rmarkdown"))
+library(tidyverse); library(lme4); library(sandwich); library(lmtest)
+SEED <- 5127; BOOT_B <- 999; set.seed(SEED)
+DATA_DIR <- NULL
+required <- c(person="perv2pub.csv",household="hhv2pub.csv",trip="tripv2pub.csv")
+optional <- c(long_distance="ldtv2pub.csv",vehicle="vehv2pub.csv")
+candidates <- if(is.null(DATA_DIR)) c(".","data/raw","raw","input") else DATA_DIR
+ok <- vapply(candidates,function(x) all(file.exists(file.path(x,required))),logical(1))
+stopifnot(any(ok)); DATA <- candidates[which(ok)[1]]
+OUT <- "outputs_URBAN5127_R"; dir.create(OUT,showWarnings=FALSE)
+save_table <- function(x,name,show=TRUE){write_csv(as_tibble(x),file.path(OUT,paste0(name,".csv"))); if(show) print(knitr::kable(x,digits=4))}
+fig <- function(p,name){ggsave(file.path(OUT,paste0(name,".png")),p,width=8,height=5,dpi=180); print(p)}
+theme_set(theme_minimal()); capture.output(sessionInfo(),file=file.path(OUT,"versions.txt"))
+```
+
+## 2. Data and preparation
+
+### 2.1 Source, unit of analysis and relationship checks
+The 2022 NextGen NHTS public-use Core Data (v2.1, FHWA) contain linked household, person and trip tables. Long-distance and vehicle tables are catalogued if available, but not joined because their unit of observation is different and they are unnecessary for the research question. The key for a person is `HOUSEID + PERSONID`; a household has `HOUSEID`; a trip has `HOUSEID + PERSONID + TRIPID`. Validating unique keys and referential integrity avoids duplicated or incorrectly matched journeys. Common household attributes are checked against the household table before using their person-table copies. Raw codes are read as strings to preserve leading zeroes.
+
+```{r step-4}
+files <- c(required,optional[file.exists(file.path(DATA,optional))])
+raw <- lapply(files,function(f) read_csv(file.path(DATA,f),col_types=cols(.default=col_character()),show_col_types=FALSE))
+save_table(tibble(table=names(files),file=unname(files),rows=map_int(raw,nrow),columns=map_int(raw,ncol),sha256=map_chr(files,~digest::digest(file.path(DATA,.x),algo="sha256",file=TRUE))),"inventory")
+p <- raw$person; h <- raw$household; t <- raw$trip; key <- c("HOUSEID","PERSONID")
+check_key <- function(x,k) stopifnot(!anyNA(x[k]),!anyDuplicated(x[k]))
+check_key(p,key); check_key(h,"HOUSEID"); check_key(t,c(key,"TRIPID"))
+stopifnot(nrow(anti_join(t,p,by=key))==0,nrow(anti_join(p,h,by="HOUSEID"))==0)
+shared <- c("HTPPOPDN","HHSIZE","HHVEHCNT","TRAVDAY","STRATUMID")
+check <- left_join(select(p,HOUSEID,all_of(shared)),select(h,HOUSEID,all_of(shared)),by="HOUSEID",suffix=c("_p","_h"))
+checks <- tibble(variable=shared,mismatches=map_int(shared,~sum(is.na(check[[paste0(.x,"_p")]]) | is.na(check[[paste0(.x,"_h")]]) | check[[paste0(.x,"_p")]]!=check[[paste0(.x,"_h")]])))
+save_table(checks,"household_checks"); stopifnot(all(checks$mismatches==0))
+```
+
+### 2.2 Outcome construction and inclusion criteria
+For person $i$ in household $j$, with $n_{ij}$ recorded trips on their assigned travel day, calculate
+
+$$Y_{ij}=\frac{1}{n_{ij}}\sum_{k=1}^{n_{ij}}d_{ijk}.$$
+
+This choice gives each adult traveller one observation, rather than giving more influence to frequent travellers through repeated trip-level rows. It does not estimate mean distance per trip pooled across all trip records or total daily travel distance. Restrict ages to 18+, retain only people with at least one recorded trip, require every recorded trip distance to be finite and nonnegative, restrict density to codes 01–08 and require valid controls and positive person weights. Keep valid zero distances. A missing or invalid trip distance excludes the person's entire record, avoiding an incomplete mean. The same complete-case sample is used in nested models, so model comparisons are not driven by changing observations.
+
+Preserving the original eight density classes allows nonlinear category differences without treating unequal density intervals as a continuous metric. Four classes group adjacent original codes (D1–D2 → G1, D3–D4 → G2, D5–D6 → G3, D7–D8 → G4) for a more parsimonious interaction. Categories are ordered from lower to higher density. Numerical density thresholds should be taken from the survey codebook rather than inferred from the category numbers.
+
+| Variable | NHTS source / construction | Level and coding |
+|---|---|---|
+| Mean trip distance | TRPMILES, average within person | Continuous, miles |
+| Transformed mean trip distance | $\ln(1+Y)$ | Continuous, dimensionless log scale |
+| Residential population density | HTPPOPDN | Household; D1–D8, reference D1 |
+| Aggregated density | Adjacent pairs of original codes | Household; G1–G4, reference G1 |
+| Age | R_AGE; centre at sample mean; include squared term | Person; years |
+| Employment | WORKER | Person; Worker vs Non-worker (reference) |
+| Household size | HHSIZE | Household; count |
+| Vehicle ownership | HHVEHCNT | Household; 0, 1 (reference), 2+ |
+| Survey day | TRAVDAY | Categorical; code 01 reference |
+| Person survey weight | WTPERFIN | Positive numeric; weighted sensitivity only |
+| Household identifier | HOUSEID | Random-intercept grouping key |
+
+
+
+```{r step-6}
+t <- mutate(t,miles=as.numeric(TRPMILES),valid=is.finite(miles)&miles>=0)
+a <- t |> group_by(across(all_of(key))) |> summarise(recorded_trips=n(),all_valid=all(valid),mean_trip_miles=mean(miles),.groups="drop")
+d <- left_join(p,a,by=key) |> mutate(recorded_trips=coalesce(recorded_trips,0L),age=as.numeric(R_AGE),hh_size=as.numeric(HHSIZE),vehicles=as.numeric(HHVEHCNT),person_weight=as.numeric(WTPERFIN))
+stopifnot(all(as.numeric(d$CNTTDTR)==d$recorded_trips))
+flow <- tibble(stage="raw",persons=nrow(d),households=n_distinct(d$HOUSEID))
+rules <- list(adult=quote(is.finite(age)&age>=18),traveller=quote(recorded_trips>0),valid_distance=quote(all_valid),density=quote(HTPPOPDN %in% sprintf("%02d",1:8)),worker=quote(WORKER %in% c("01","02")),size=quote(is.finite(hh_size)&hh_size>0),vehicle=quote(is.finite(vehicles)&vehicles>=0),day=quote(TRAVDAY %in% sprintf("%02d",1:7)),weight=quote(is.finite(person_weight)&person_weight>0))
+for(nm in names(rules)){d <- filter(d,!!rules[[nm]]); flow <- add_row(flow,stage=nm,persons=nrow(d),households=n_distinct(d$HOUSEID))}
+flow$excluded <- c(NA,-diff(flow$persons)); save_table(flow,"sample_flow")
+d <- d |> mutate(density_8=factor(paste0("D",as.integer(HTPPOPDN)),levels=paste0("D",1:8)),density_4=factor(paste0("G",ceiling(as.integer(HTPPOPDN)/2)),levels=paste0("G",1:4)),worker=factor(if_else(WORKER=="01","Worker","Non-worker"),levels=c("Non-worker","Worker")),car_group=factor(case_when(vehicles==0~"0",vehicles==1~"1",TRUE~"2+"),levels=c("1","0","2+")),survey_day=factor(TRAVDAY,levels=sprintf("%02d",1:7)),age_c=age-mean(age),log_trip_miles=log1p(mean_trip_miles)) |> select(all_of(key),recorded_trips,mean_trip_miles,log_trip_miles,density_8,density_4,age,age_c,worker,hh_size,vehicles,car_group,survey_day,person_weight,STRATUMID)
+stopifnot(!anyNA(d),!anyDuplicated(d[key]),all((d |> group_by(HOUSEID) |> summarise(across(c(density_8,car_group,hh_size),n_distinct)) |> select(-HOUSEID))==1))
+save_table(d,"analysis_data",FALSE)
+```
+
+**Sample interpretation.** The supplied dataset contains 16,997 people. After restricting to adults, recorded travellers, complete trip distances and valid covariates, 9,052 people in 6,113 households remain. The substantial reduction when requiring trips is an intentional change of target population, not a random missing-data correction. The results should not be generalised to adults who made no recorded trips. The testable outcome is a person's travel-day mean, not habitual individual travel.
+
+
+
+## 3. Exploratory analysis
+### 3.1 Univariate summaries and outcome distribution
+
+Descriptive summaries identify asymmetry, dispersion and uneven category sizes before any model is fitted. Examine both mean and median, spread and quantiles; use the unweighted sample and person-weighted summaries (ratio estimators) to distinguish the observed sample from weighted descriptive patterns. We display the raw histogram with an explicit zoom and log1p histogram rather than deleting the upper tail from main models.
+
+```{r step-9}
+skewness <- function(x) mean((x-mean(x))^3)/mean((x-mean(x))^2)^1.5
+excess <- function(x) mean((x-mean(x))^4)/mean((x-mean(x))^2)^2-3
+num <- map_dfr(c("mean_trip_miles","log_trip_miles","age","hh_size","recorded_trips"),function(v){x<-d[[v]]; tibble(variable=v,n=length(x),mean=mean(x),sd=sd(x),min=min(x),p01=quantile(x,.01),p25=quantile(x,.25),median=median(x),p75=quantile(x,.75),p90=quantile(x,.9),p95=quantile(x,.95),p99=quantile(x,.99),max=max(x))})
+save_table(num,"numeric_summary")
+vars <- c("density_8","density_4","car_group","worker","survey_day")
+save_table(map_dfr(vars,function(v) d |> group_by(category=as.character(.data[[v]])) |> summarise(persons=n(),households=n_distinct(HOUSEID),weight_sum=sum(person_weight),.groups="drop") |> mutate(variable=v,sample_pct=100*persons/nrow(d),weighted_pct=100*weight_sum/sum(d$person_weight))),"categorical_summary")
+print(c(zeros=sum(d$mean_trip_miles==0),raw_skew=skewness(d$mean_trip_miles),log_skew=skewness(d$log_trip_miles)))
+cs <- count(d,HOUSEID,name="persons_per_household"); save_table(count(cs,persons_per_household,name="households") |> mutate(persons=persons_per_household*households),"household_size_distribution")
+q95 <- quantile(d$mean_trip_miles,.95)
+fig(ggplot(filter(d,mean_trip_miles<=q95),aes(mean_trip_miles))+geom_histogram(bins=40)+geom_vline(xintercept=median(d$mean_trip_miles),linetype=2),"01_raw_distribution")
+fig(ggplot(d,aes(log_trip_miles))+geom_histogram(bins=40),"01_log_distribution")
+save_table(semi_join(t,slice_max(d,mean_trip_miles,n=10,with_ties=FALSE),by=key) |> group_by(TRPTRANS) |> summarise(trips=n(),median_trip_miles=median(miles),max_trip_miles=max(miles),.groups="drop"),"upper_tail_mode_codes")
+```
+
+**Interpretation.** The mean (18.24 miles) is substantially above the median (5.57 miles); the 99th percentile is 285.37 miles and maximum is 2,435.91 miles. There are 49 valid zero-distance means. Those values may be valid long trips or reporting problems; we do not assume they are invalid solely because they are extreme. The raw histogram is zoomed for legibility only. Log1p transformation retains zero outcomes while reducing tail dominance. Transformation changes the estimand to the conditional mean of log(1 + distance), so the raw-miles models are retained as an explicit sensitivity analysis. Household size distribution also shows that many participants share a household.
+
+### 3.2 Bivariate summaries: density, vehicle ownership and distance
+Compare mean, median and weighted mean by density. The median is informative for skewed distributions; weighted means check the effect of survey weights on descriptive patterns. Examine counts of both persons and households across the density × vehicle combinations; a small number of households can weaken interaction precision even if the total sample is large.
+
+```{r step-11}
+desc <- setNames(lapply(vars,function(v){z<-d |> group_by(across(all_of(v))) |> summarise(persons=n(),households=n_distinct(HOUSEID),mean_miles=mean(mean_trip_miles),median_miles=median(mean_trip_miles),sd_miles=sd(mean_trip_miles),weighted_mean_miles=weighted.mean(mean_trip_miles,person_weight),.groups="drop"); save_table(z,paste0(v,"_descriptive")); z}),vars)
+for(v in c("density_8","density_4")) save_table(d |> group_by(across(all_of(c(v,"car_group")))) |> summarise(persons=n(),households=n_distinct(HOUSEID),mean_miles=mean(mean_trip_miles),median_miles=median(mean_trip_miles),.groups="drop"),paste0(v,"_cells"))
+fig(ggplot(pivot_longer(desc$density_8,c(mean_miles,median_miles,weighted_mean_miles)),aes(density_8,value,fill=name))+geom_col(position="dodge"),"02_density_summary")
+fig(ggplot(d,aes(density_8,log_trip_miles))+geom_boxplot(outlier.size=.5),"03_density_boxplot")
+ageprofile <- d |> mutate(age_band=cut(age,c(17,25,35,45,55,65,75,100))) |> group_by(age_band) |> summarise(age=mean(age),log_trip_miles=mean(log_trip_miles),.groups="drop")
+fig(ggplot(d,aes(age,log_trip_miles))+geom_point(alpha=.1)+geom_line(data=ageprofile,colour="red")+geom_point(data=ageprofile,colour="red"),"04_age")
+fig(ggplot(count(d,density_4,car_group),aes(car_group,density_4,fill=n))+geom_tile()+geom_text(aes(label=n)),"04_interaction_cells")
+```
+
+**Interpretation.** Higher density generally corresponds to shorter distances, particularly in median comparisons; the raw means are less consistently ordered because long journeys affect them. With four groups the unweighted means decline from approximately 22.6 miles (G1) to 11.6 (G4), while medians decline from 8.28 to 3.20 miles. Survey-weighted means also decline. These are unadjusted associations, not causal effects. Eight density categories crossed with three vehicle groups create 24 cells, with the D1/no-vehicle combination containing only six persons. Pairing adjacent categories improves but does not eliminate sparsity. Thus use the eight-category main-effect specification and test the interaction on both four and eight categories.
+
+
+
+## 4. Regression strategy and model specification
+
+### 4.1 Household clustering: why a multilevel regression?
+Many adult observations share residential density, vehicles, environment and travel preferences within their household. Ordinary least squares (OLS) assumes independence for conventional standard errors; treating these observations as unrelated could overstate precision. A random-intercept linear mixed-effects model allows the baseline level to vary across households.
+
+$$g(Y_{ij})=\beta_0+\mathbf X_{ij}\boldsymbol\beta+u_j+\epsilon_{ij},\quad
+u_j\sim N(0,\tau^2),\quad \epsilon_{ij}\sim N(0,\sigma^2)$$
+
+where $g(Y)=Y$ (raw miles) or $g(Y)=\ln(1+Y)$ (primary transformed scale), $u_j$ is a household random intercept, and $\epsilon_{ij}$ is individual residual variation. The model assumes conditional independence within households given the random intercept and covariates, independence across households, constant residual variance, and a random intercept uncorrelated with the included predictors. It estimates *between-household* associations for variables constant within households, not household fixed-effects estimates.
+
+$$ICC=\frac{\tau^2}{\tau^2+\sigma^2}$$
+
+The null-model ICC describes the proportion of model variance at household level; adjusted ICC represents residual household correlation. A large ICC supports the need to address clustering; it is not itself a hypothesis test.
+
+### 4.2 Sequential fixed-effects specifications
+
+| Model | Covariates | Density | Vehicles | Density × vehicles |
+|---|---|---|---|---|
+| Null | None | – | – | – |
+| M0 | Age, age², employment, household size, day | – | – | – |
+| M1 | Same | 8 | – | – |
+| M_vehicle | Same | – | 3 | – |
+| M2 | Same | 8 | 3 | – |
+| M2_4 | Same | 4 | 3 | – |
+| M3_4 | Same | 4 | 3 | Yes |
+| M3_8 | Same | 8 | 3 | Yes |
+
+All have a household random intercept. Fit with ML for comparable fixed-effect likelihoods; final parameter estimation uses REML after selecting the fixed-effect structure. Primary scale is log1p based on EDA/assumption checks, not selected to maximise significance. Raw miles are also fitted to reflect the original arithmetic-distance outcome. The mixed-model software does not implement NHTS multilevel survey weights; unweighted estimates are conditional sample-model associations. Weighting is investigated separately using WLS and household-clustered covariance.
+
+
+
+```{r step-14}
+controls <- "age_c + I(age_c^2) + worker + hh_size + survey_day"
+rhs <- c(Null="1",M0=controls,M1=paste(controls,"+ density_8"),M2=paste(controls,"+ density_8 + car_group"),M2_4=paste(controls,"+ density_4 + car_group"),M3_4=paste(controls,"+ density_4 * car_group"),M3_8=paste(controls,"+ density_8 * car_group"),M_vehicle=paste(controls,"+ car_group"))
+ys <- c("mean_trip_miles","log_trip_miles")
+fit <- function(data,y,name,reml=FALSE){lmer(as.formula(paste(y,"~",rhs[[name]],"+ (1|HOUSEID)")),data=data,REML=reml,control=lmerControl(optimizer="bobyqa",optCtrl=list(maxfun=200000)))}
+metrics <- function(r){vu<-as.numeric(VarCorr(r)$HOUSEID[1,1]); ve<-sigma(r)^2; tibble(n=nobs(r),converged=is.null(r@optinfo$conv$lme4$messages)&&isTRUE(r@optinfo$conv$opt==0),singular=isSingular(r),household_var=vu,residual_var=ve,ICC=vu/(vu+ve),AIC=if(isREML(r)) NA_real_ else AIC(r),BIC=if(isREML(r)) NA_real_ else BIC(r),logLik=as.numeric(logLik(r)))}
+models <- setNames(lapply(ys,function(y) setNames(lapply(names(rhs),function(nm) fit(d,y,nm)),names(rhs))),ys)
+fit_table <- map_dfr(ys,function(y) map_dfr(names(rhs),function(nm) bind_cols(tibble(outcome=y,model=nm),metrics(models[[y]][[nm]]))))
+save_table(fit_table,"model_fit"); stopifnot(all(fit_table$converged),all(fit_table$n==nrow(d)))
+```
+
+### 4.3 Joint tests and model selection
+The LRT compares nested ML models with the same response and observations: $LR=2(\ell_{full}-\ell_{reduced})$. Its degrees of freedom are the difference in the numbers of fixed-effect parameters. Test the full factor or interaction as a block. AIC and BIC penalise model complexity; smaller values favour a balance of fit and parsimony. Never compare AIC/BIC directly between raw and log-transformed responses.
+
+```{r step-16}
+coef_mixed <- function(r){b<-fixef(r); se<-sqrt(diag(vcov(r))); tibble(term=names(b),estimate=unname(b),SE=unname(se),p=2*pnorm(-abs(b/se)),lower=b-1.96*se,upper=b+1.96*se)}
+coeff <- map_dfr(ys,function(y) map_dfr(names(rhs),function(nm) mutate(coef_mixed(models[[y]][[nm]]),outcome=y,model=nm)))
+pairs <- list(c("Null","M0"),c("M0","M1"),c("M1","M2"),c("M2_4","M3_4"),c("M2","M3_8"),c("M_vehicle","M2"),c("M_vehicle","M2_4"),c("M2_4","M2"))
+lrt <- map_dfr(ys,function(y) map_dfr(pairs,function(ab){a<-models[[y]][[ab[1]]]; z<-models[[y]][[ab[2]]]; lr<-2*as.numeric(logLik(z)-logLik(a)); df<-length(fixef(z))-length(fixef(a)); tibble(outcome=y,reduced=ab[1],full=ab[2],LR=lr,df=df,p=if(lr>=-1e-5) pchisq(max(0,lr),df,lower.tail=FALSE) else NA_real_)}))
+save_table(lrt,"nested_tests"); save_table(coeff,"coefficients",FALSE)
+```
+
+**Reading the results.** In the source Python run, ICC is approximately 0.814 for the raw null model and 0.604 for the transformed null model; M2 still has an adjusted ICC around 0.574 on the log scale. Hence household dependence remains substantial even after adjustment. On the log scale the block tests support the demographic specification, density and vehicles. Density remains jointly associated with the outcome after vehicle adjustment ($p\approx3.0\times10^{-38}$). H1 and H2 are supported for the transformed outcome. Both interaction tests are non-significant (M3_4 vs M2_4: $p\approx0.311$; M3_8 vs M2: $p\approx0.348$), so H3 is not supported; this is not evidence that all group-specific associations are identical.
+
+The raw-distance density block conditional on vehicles is not significant ($p\approx0.381$), an important qualification. Raw and transformed models estimate different outcomes, and the raw model is particularly vulnerable to heavy-tail observations. In the transformed models AIC favours M2, whereas BIC favours M2_4. The likelihood comparison of eight versus four density categories gives $p\approx0.0145$. M2 is retained for its finer categorisation and lack of interaction terms; M2_4 is a parsimonious sensitivity model.
+
+### 4.4 Regression specification checks: age curvature and cluster-robust OLS
+Compare M2 with and without the centred age-squared term using a nested ML LRT. This directly tests whether a quadratic age term adds explanatory contribution beyond linear age. Fit OLS with the same covariates, first using ordinary model-based standard errors and then household-cluster-robust standard errors. Cluster covariance adjusts inference, not the OLS coefficients. Joint Wald/F tests assess density, vehicles and interaction terms using clustered covariance. This complements the mixed model without imposing a normally distributed household random intercept.
+
+
+
+```{r step-19}
+age_linear <- update(models$log_trip_miles$M2,.~.-I(age_c^2))
+lr_age <- 2*as.numeric(logLik(models$log_trip_miles$M2)-logLik(age_linear)); save_table(tibble(LR=lr_age,df=1,p=pchisq(max(0,lr_age),1,lower.tail=FALSE)),"age_specification")
+cluster_fit <- function(data,y,nm,weighted=FALSE){f<-as.formula(paste(y,"~",rhs[[nm]])); r<-if(weighted) lm(f,data=data,weights=person_weight) else lm(f,data=data); V<-vcovCL(r,cluster=data$HOUSEID,type="HC1",cadjust=TRUE); list(r=r,V=V,df=n_distinct(data$HOUSEID)-1)}
+cluster_coef <- function(o){b<-coef(o$r); se<-sqrt(diag(o$V)); q<-qt(.975,o$df); tibble(term=names(b),estimate=unname(b),SE=unname(se),p=2*pt(-abs(b/se),o$df),lower=b-q*se,upper=b+q*se)}
+ols <- setNames(lapply(ys,function(y) setNames(lapply(c("M2","M2_4","M3_4","M3_8"),function(nm) cluster_fit(d,y,nm)),c("M2","M2_4","M3_4","M3_8"))),ys)
+rows<-list(); blocks<-list()
+for(y in ys) for(nm in names(ols[[y]])){o<-ols[[y]][[nm]]; z<-cluster_coef(o); rows[[length(rows)+1]]<-mutate(z,outcome=y,model=nm,OLS_SE=sqrt(diag(vcov(o$r)))); terms<-z$term; ids<-list(density=which(grepl("density_",terms)&!grepl(":",terms)),vehicles=which(grepl("car_group",terms)&!grepl(":",terms)),interaction=which(grepl(":",terms))); for(bl in names(ids)){j<-ids[[bl]]; if(!length(j)||(startsWith(nm,"M3")&&bl!="interaction")) next; beta<-coef(o$r)[j]; Fv<-as.numeric(crossprod(beta,solve(o$V[j,j,drop=FALSE],beta)))/length(j); blocks[[length(blocks)+1]]<-tibble(outcome=y,model=nm,block=bl,F=Fv,df_num=length(j),df_denom=o$df,p=pf(Fv,length(j),o$df,lower.tail=FALSE))}}
+save_table(bind_rows(rows),"ols_comparison",FALSE); save_table(bind_rows(blocks),"cluster_robust_joint_tests")
+```
+
+The cluster-robust OLS density block remains strongly significant for the log1p M2 (p ≈ 4.23 × 10⁻³⁹), and log-scale interactions remain non-significant (four groups: p = 0.309; eight groups: p = 0.160). On the raw scale, the eight-category M2 robust density block is not significant (p = 0.113), though the four-category counterpart is (p = 0.026); hence raw-scale conclusions are sensitive to density coding and model choice. The quadratic-age LRT gives LR = 9.32, df = 1, p = 0.0023, supporting curvature. Standard errors for transformed-model density coefficients are generally larger under household clustering. These checks complement the mixed-model tests and avoid treating correlated observations as independent.
+
+
+
+## 5. Regression diagnostics and assumptions
+### 5.1 Residuals, fitted values, random effects and variance inflation
+Conditional residuals subtract both fixed effects and the estimated household intercept; marginal residuals subtract fixed effects only. Conditional residual-versus-fitted plots assess model form and variance stability. Q–Q plots assess departure from Gaussian tails. The empirical distribution of predicted household effects (BLUPs) is only a rough diagnostic because BLUPs are shrunk estimates, not observed latent effects.
+
+VIF checks the fixed-effect design columns for collinearity. The OLS Breusch–Pagan and Cook's-distance summaries are auxiliary screens only: their conventional assumptions do not account for clustering and they do not justify deleting cases. Neither successful convergence nor a high R² establishes correct specification.
+
+```{r step-22}
+diag_rows<-list(); r2<-list(); residual_groups<-list()
+for(y in ys) for(nm in names(rhs)){r<-models[[y]][[nm]]; X<-getME(r,"X"); fixed<-as.vector(X%*%fixef(r)); m<-metrics(r); vf<-var(fixed); den<-vf+m$household_var+m$residual_var; r2[[length(r2)+1]]<-tibble(outcome=y,model=nm,marginal_R2=vf/den,conditional_R2=(vf+m$household_var)/den); if(nm!="M2") next
+ cond<-residuals(r); marginal<-model.response(model.frame(r))-fixed; re<-ranef(r)$HOUSEID[,1]; fitted<-fitted(r); o<-ols[[y]]$M2$r; xx<-model.matrix(o); vif<-sapply(2:ncol(xx),function(j) 1/(1-summary(lm(xx[,j]~xx[,-c(1,j),drop=FALSE]))$r.squared)); save_table(tibble(term=colnames(xx)[-1],VIF=vif),paste0(y,"_vif")); H<-r@optinfo$derivs$Hessian
+ diag_rows[[length(diag_rows)+1]]<-tibble(outcome=y,rank=qr(X)$rank,columns=ncol(X),conditional_skew=skewness(cond),conditional_excess_kurtosis=excess(cond),marginal_skew=skewness(marginal),marginal_excess_kurtosis=excess(marginal),BLUP_skew=skewness(re),max_predictor_VIF=max(vif),min_cov_eigenvalue=min(eigen(as.matrix(vcov(r)),symmetric=TRUE)$values),min_deviance_hessian_eigenvalue=if(is.null(H)) NA_real_ else min(eigen(H,symmetric=TRUE)$values),OLS_BP_p_screen=bptest(o)$p.value,OLS_Cook_flags=sum(cooks.distance(o)>4/nrow(d)))
+ residual_groups[[length(residual_groups)+1]]<-mutate(d,conditional=cond,marginal=marginal) |> group_by(density_8,car_group) |> summarise(n=n(),conditional_sd=sd(conditional),marginal_sd=sd(marginal),.groups="drop") |> mutate(outcome=y)
+ draw<-function(){op<-par(mfrow=c(2,3)); on.exit(par(op)); plot(fitted,cond,pch=16,cex=.35); abline(h=0); qqnorm(cond,main="Conditional residual Q-Q"); qqline(cond); qqnorm(re,main="Household BLUP Q-Q"); qqline(re); plot(fixed,marginal,pch=16,cex=.35); abline(h=0); qqnorm(marginal,main="Marginal residual Q-Q"); qqline(marginal); plot(fitted,sqrt(abs(cond)/sigma(r)),pch=16,cex=.35,ylab="Scale-location")}; png(file.path(OUT,paste0("05_diagnostics_",y,".png")),width=1400,height=850); draw(); dev.off(); draw()
+}
+save_table(bind_rows(diag_rows),"extended_diagnostics"); save_table(bind_rows(r2),"multilevel_r2"); save_table(bind_rows(residual_groups),"residual_group_sd",FALSE)
+```
+
+**Critical evaluation.** The raw-distance conditional residuals are severely right-skewed with heavy tails (skewness about 6.36 and excess kurtosis about 219). Transformation markedly reduces this (about 0.62 and 3.21), but the log-scale residuals and BLUPs still depart from Gaussian tails and the residual-vs-fitted patterns are not uniformly dispersed. The OLS BP test on the log scale flags heteroscedasticity, although it ignores household dependence. It would be incorrect to claim that log transformation completely satisfies normality or homoscedasticity. We therefore use multiple sensitivity estimators and a household bootstrap rather than relying solely on conventional mixed-model standard errors.
+
+The design has full rank and the maximum predictor VIF is around 2.15, so severe multicollinearity is not apparent. A positive model covariance/Hessian and convergence support numerical estimation but cannot establish theoretical exogeneity. Between-household independence is untested beyond the available household identifier; residual spatial dependence may remain. Omitted characteristics and self-selection may bias the estimated conditional associations. These are not resolved merely by adding random intercepts.
+
+### 5.2 Explained variance (mixed-model R²)
+Define $V_f=Var(X\hat\beta)$, $V_u=\hat\tau^2$, and $V_e=\hat\sigma^2$.
+$R_m^2=V_f/(V_f+V_u+V_e)$ measures fixed-effect explained variance, and
+$R_c^2=(V_f+V_u)/(V_f+V_u+V_e)$ includes the household effect. For M2 on the log scale these are about 0.073 and 0.605, respectively. The modest marginal R² is substantively important: density and measured predictors explain only a small share of individual variation. Conditional R² is not an out-of-sample prediction score and does not imply causal explanation.
+
+
+
+## 6. Main results
+### 6.1 Final REML model and density contrasts
+After the ML tests and diagnostic comparison, report the eight-category additive log1p mixed model (M2). With log1p as response, a density contrast $\beta$ represents a difference in expected log(1 + mean distance), holding model covariates fixed. $100(e^\beta-1)$ is the percentage contrast in the geometric mean of **1 + individual mean distance** (not the arithmetic mean mileage). The table reports pointwise 95% Wald intervals; the global factor LRT is the primary density test, rather than interpreting each category's p-value as a separate confirmatory discovery.
+
+```{r step-25}
+final <- fit(d,"log_trip_miles","M2",TRUE); stopifnot(metrics(final)$converged); print(summary(final)); print(metrics(final))
+final_table <- coef_mixed(final) |> mutate(across(c(estimate,lower,upper),~if_else(grepl("^(density_|car_group|worker|survey_day)",term),100*expm1(.x),NA_real_),.names="pct_{.col}"))
+save_table(final_table,"final_coefficients")
+fig(ggplot(filter(final_table,startsWith(term,"density_8")),aes(estimate,term))+geom_vline(xintercept=0,linetype=2)+geom_point()+geom_errorbar(aes(xmin=lower,xmax=upper),orientation="y",width=.15),"06_final_density_forest")
+save_table(filter(coeff,outcome=="log_trip_miles",model %in% c("M1","M2"),startsWith(term,"density_8")) |> select(term,model,estimate) |> pivot_wider(names_from=model,values_from=estimate),"density_vehicle_adjustment")
+```
+
+**Density and vehicle ownership.** D2–D8 coefficients are negative relative to D1. The D8 contrast is about −0.655 (95% CI approximately −0.822 to −0.487). The corresponding percentage contrast is −48.0% in the shifted geometric mean. The D3/D4 differences are not strictly ordered; describe the pattern as broadly negative, not a perfectly monotonic dose–response. Category-specific intervals are unadjusted for multiple comparisons; the jointly significant density block and overall pattern are the central findings.
+
+Vehicle ownership is also associated with transformed mean distance: relative to one vehicle, zero vehicles has a coefficient near −0.457, and two or more near +0.254. The D8 coefficient attenuates when vehicle ownership is added (from approximately −0.963 to −0.655). Attenuation is consistent with shared variation between density and vehicle ownership, but it does not identify mediation or establish causality.
+
+Employment has a positive coefficient; the age-square term captures curvature, so the association of a one-year increase depends on starting age. Household size has weak evidence at the 5% threshold. These are adjusted conditional associations, not effects of intervening on the covariates.
+
+
+
+### 6.2 Adjusted predictions and interaction analysis
+Standardise predictions using the observed complete-case covariate distribution: set every individual to each density category in turn, retain other covariate values, evaluate the fixed-effect design, and average model-scale predictions. Report confidence intervals for the mean fixed-effect linear predictor, not prediction intervals for an individual. For log1p outcomes, the shifted geometric summary is $\exp(\bar\eta)-1$. The model-implied arithmetic mean is the average of $\exp(\eta_i+(\tau^2+\sigma^2)/2)-1$ over profiles; this assumes Gaussian random intercepts/residuals and constant variance. Because diagnostics show departures, this model-dependent estimate is secondary, not claimed as a reliable observed arithmetic mean.
+
+The M3_4 interaction predictions standardise both density and vehicle ownership. They show the pattern while the joint LRT/cluster-robust test assesses whether group differences in the density association are supported. Prediction at sparse or poorly overlapping exposure combinations should be interpreted cautiously.
+
+```{r step-28}
+adjusted <- function(r,data,settings,y,nm){b<-fixef(r); V<-as.matrix(vcov(r)); m<-metrics(r); map_dfr(seq_len(nrow(settings)),function(i){nd<-data; for(v in names(settings)) nd[[v]]<-factor(rep(as.character(settings[[v]][i]),nrow(nd)),levels=levels(data[[v]])); X<-model.matrix(delete.response(terms(lme4::nobars(formula(r)))),nd,contrasts.arg=attr(getME(r,"X"),"contrasts"))[,names(b),drop=FALSE]; x<-colMeans(X); mu<-sum(x*b); se<-sqrt(as.numeric(t(x)%*%V%*%x)); bind_cols(settings[i,,drop=FALSE],tibble(outcome=y,model=nm,estimate=mu,lower=mu-1.96*se,upper=mu+1.96*se,shifted_geometric_miles=if(y=="log_trip_miles") expm1(mu) else NA_real_,model_arithmetic_miles=if(y=="log_trip_miles") mean(expm1(X%*%b+(m$household_var+m$residual_var)/2)) else mu))})}
+pred<-adjusted(final,d,tibble(density_8=levels(d$density_8)),"log_trip_miles","M2_REML"); save_table(pred,"adjusted_density_main")
+fig(ggplot(pred,aes(density_8,estimate,group=1))+geom_line()+geom_point()+geom_errorbar(aes(ymin=lower,ymax=upper),width=.1),"07_adjusted_density")
+interaction<-map_dfr(ys,function(y) adjusted(models[[y]]$M3_4,d,expand_grid(density_4=levels(d$density_4),car_group=levels(d$car_group)),y,"M3_4_ML")); save_table(interaction,"adjusted_interaction")
+fig(ggplot(filter(interaction,outcome=="log_trip_miles"),aes(density_4,estimate,colour=car_group,group=car_group))+geom_line()+geom_point()+geom_errorbar(aes(ymin=lower,ymax=upper),width=.1),"08_density_vehicle_interaction")
+save_table(map_dfr(ys,function(y) adjusted(models[[y]]$M2_4,d,tibble(density_4=levels(d$density_4)),y,"M2_4")),"adjusted_four_density",FALSE)
+```
+
+Predicted log1p distance generally decreases as density rises after standardisation. Vehicle ownership groups appear separated, with the two-or-more vehicle group usually above the no-vehicle group, but the interaction tests do not support statistically distinct density relationships. Accordingly M3 is presented as a secondary exploratory analysis, not the selected final specification. Sparse no-car/low-density combinations limit precision. Overlap of individual confidence intervals is not itself the formal test of an interaction.
+
+## 7. Robustness and sensitivity
+### 7.1 Alternative model, influence screening and weighting
+Keep the complete sample for the main estimates; as sensitivity analyses: (i) remove the upper 0.5%, 1%, and 2% of the person-level mean distance (not data cleaning), (ii) screen households by large mean squared marginal residual and refit excluding the 10 highest-screened households, (iii) compare OLS with household-cluster robust covariance, (iv) fit WLS with WTPERFIN and clustered covariance, and (v) select one person per household with a fixed seed. The last approach removes within-household repetition but discards information and changes representation; the single draw is only a check. Survey weight sensitivity does not reproduce strata/PSUs or the complete NHTS design. The household screen is not a formal mixed-model Cook's distance.
+
+```{r step-30}
+rows<-list(); fits<-list(); influence<-list(); set.seed(SEED); one<-d[sample.int(nrow(d)),] |> distinct(HOUSEID,.keep_all=TRUE)
+for(y in ys){base<-models[[y]]$M2; rows[[length(rows)+1]]<-mutate(coef_mixed(base),outcome=y,scenario="full",method="MixedLM",n=nrow(d)); screen<-mutate(d,sq=(model.response(model.frame(base))-getME(base,"X")%*%fixef(base))^2) |> group_by(HOUSEID) |> summarise(mean_squared_marginal_residual=mean(sq),.groups="drop") |> slice_max(mean_squared_marginal_residual,n=10,with_ties=FALSE); influence[[length(influence)+1]]<-mutate(screen,outcome=y)
+ scenarios<-setNames(lapply(c(.5,1,2),function(q) filter(d,mean_trip_miles<=quantile(d$mean_trip_miles,1-q/100))),paste0("exclude_top_",c(.5,1,2),"pct")); scenarios$exclude_10_screened_households<-filter(d,!HOUSEID %in% screen$HOUSEID)
+ for(nm in names(scenarios)){r<-fit(scenarios[[nm]],y,"M2"); m<-metrics(r); fits[[length(fits)+1]]<-mutate(m,outcome=y,scenario=nm); if(m$converged) rows[[length(rows)+1]]<-mutate(coef_mixed(r),outcome=y,scenario=nm,method="MixedLM",n=nobs(r))}
+ for(nm in c("full","weighted_full","one_per_household")){sub<-if(nm=="one_per_household") one else d; o<-cluster_fit(sub,y,"M2",nm=="weighted_full"); rows[[length(rows)+1]]<-mutate(cluster_coef(o),outcome=y,scenario=nm,method=if(nm=="weighted_full") "WLS" else "cluster OLS",n=nrow(sub))}}
+sens2<-bind_rows(rows); save_table(sens2,"sensitivity_coefficients",FALSE); save_table(bind_rows(fits),"sensitivity_mixed_fit"); save_table(bind_rows(influence),"household_influence_screen",FALSE)
+z<-filter(sens2,outcome=="log_trip_miles",term=="density_8D8") |> mutate(scenario_method=paste(method,scenario,sep=" / ")); print(knitr::kable(z)); fig(ggplot(z,aes(estimate,scenario_method))+geom_vline(xintercept=0,linetype=2)+geom_point()+geom_errorbar(aes(xmin=lower,xmax=upper),orientation="y",width=.15),"09_sensitivity_D8")
+```
+
+**Interpretation.** The transformed M2 D8 contrast remains negative after excluding up to 2% of upper-tail observations, removing screened households, and using cluster-robust OLS, one-person-per-household OLS, or weighted WLS. The unweighted ML contrast is −0.655; it is −0.498 under WLS (95% CI −0.783 to −0.214). Weights therefore matter to magnitude. Raw-model ICC declines substantially under trimming, while transformed-model household ICC remains above 0.5 even after excluding the upper 2%. This suggests that family clustering is not solely caused by a small number of extreme distances. Do not discard extremes merely to obtain a desired significance result. Report both log- and raw-scale joint tests, because the raw model provides weaker evidence of a conditional density association.
+
+### 7.2 Household-level bootstrap of the primary fixed effects
+Instead of resampling individuals independently, sample the same number of households with replacement, keeping every selected household's observed members. Each duplicate draw represents a distinct copy of the household with its own random intercept. To make 999 refits practical, use an equivalent profiled maximum-likelihood calculation for a Gaussian random-intercept model. The main models use the standard statsmodels implementation; the profile method is checked against the main ML M2 coefficients and likelihood before use.
+
+For $V_j=\sigma^2(I+\lambda\mathbf{1}\mathbf{1}^T)$ where $\lambda=\tau^2/\sigma^2$, the inverse of $I+\lambda\mathbf{1}\mathbf{1}^T$ is $I-\frac{\lambda}{1+n_j\lambda}\mathbf{1}\mathbf{1}^T$. For each proposed $\lambda$, solve GLS for fixed effects and profile out $\sigma^2$; optimise the one-dimensional profile likelihood. Whole-household resampling is implemented as household multiplicities, which gives the same likelihood as repeating each household under a new ID. Percentile intervals are computed only if enough replicates succeed. This is a model robustness exercise, not a complete complex-survey bootstrap.
+
+
+
+```{r step-32}
+base<-models$log_trip_miles$M2; X<-getME(base,"X"); Y<-model.response(model.frame(base)); g<-as.integer(factor(d$HOUSEID)); G<-max(g); K<-ncol(X); sizes<-tabulate(g); SX<-rowsum(X,g,reorder=TRUE); SY<-as.vector(rowsum(Y,g,reorder=TRUE)); XX<-matrix(0,G,K*K); XY<-rowsum(X*Y,g,reorder=TRUE); YY<-as.vector(rowsum(Y^2,g,reorder=TRUE))
+for(j in seq_len(K)) for(k in seq_len(K)) XX[,j+(k-1)*K]<-rowsum(X[,j]*X[,k],g,reorder=TRUE)[,1]
+profile_ml<-function(counts){N<-sum(counts*sizes); A0<-matrix(crossprod(counts,XX),K,K); B0<-as.vector(crossprod(counts,XY)); C0<-sum(counts*YY); evaluate<-function(lam,details=FALSE){w<-counts*lam/(1+lam*sizes); A<-A0-crossprod(SX,SX*w); B<-B0-as.vector(crossprod(SX,SY*w)); C<-C0-sum(w*SY^2); beta<-tryCatch(solve(A,B),error=function(e) rep(NA_real_,K)); rss<-C-sum(B*beta); if(!is.finite(rss)||rss<=0) return(if(details) NULL else Inf); s2<-rss/N; nll<-.5*(N*(log(2*pi*s2)+1)+sum(counts*log1p(lam*sizes))); if(details) list(beta=beta,logLik=-nll,vu=lam*s2,ve=s2) else nll}; opt<-optimize(function(z)evaluate(exp(z)),c(-15,15),tol=1e-7); lam<-exp(opt$minimum); if(evaluate(0)<evaluate(lam)) lam<-0; evaluate(lam,TRUE)}
+benchmark<-profile_ml(rep(1,G)); stopifnot(max(abs(benchmark$beta-fixef(base)))<.002,abs(benchmark$logLik-as.numeric(logLik(base)))<.02)
+set.seed(SEED); draws<-vector("list",BOOT_B); failures<-list()
+for(j in seq_len(BOOT_B)){res<-tryCatch(profile_ml(tabulate(sample.int(G,G,replace=TRUE),nbins=G)),error=function(e) NULL); if(is.null(res)||any(!is.finite(res$beta))) failures[[length(failures)+1]]<-tibble(replicate=j,error="Failed profile fit") else draws[[j]]<-as_tibble_row(setNames(res$beta,colnames(X))) |> mutate(replicate=j); if(j%%100==0) message(j,"/",BOOT_B)}
+boot<-bind_rows(draws); stopifnot(nrow(boot)>=max(20,.8*BOOT_B)); save_table(boot,"bootstrap_draws",FALSE); save_table(bind_rows(tibble(replicate=integer(),error=character()),bind_rows(failures)),"bootstrap_failures",FALSE)
+intervals<-map_dfr(colnames(X),function(v) tibble(term=v,bootstrap_lower=quantile(boot[[v]],.025),bootstrap_upper=quantile(boot[[v]],.975),successful=nrow(boot))); save_table(intervals,"bootstrap_intervals")
+```
+
+In the source Python run, all 999 household bootstrap refits succeeded. The profiled method reproduced the full-sample source Python ML coefficients and log-likelihood to the displayed precision. All seven pointwise density intervals are negative; D8 is −0.833 to −0.462 (Wald interval approximately −0.822 to −0.487). Even D2 remains below zero (−0.204 to −0.011), although its interval is close to zero. This supports the stability of the negative association on the log scale. Percentile intervals do not fix omitted confounding, complex survey design or outcome-model misspecification, and they are pointwise, not multiplicity-adjusted.
+
+## 8. Findings and limitations
+
+The analysis provides evidence of an adjusted negative association between residential density and transformed mean trip distance among adult travellers. Vehicle ownership is associated with the outcome and partly shares the density-related variation. The estimated household correlation is substantial: attending to the family clustering issue is necessary to avoid treating related observations as independent. A household random intercept and clustered OLS address that issue in different ways; the bootstrap and trimming further check robustness. Neither aggregated nor eight-category interaction tests provide strong support for effect modification by household vehicle ownership.
+
+The evidence is qualified by the weak conditional density block in the raw-miles model: negative associations on the log1p scale should not be restated as proven differences in the arithmetic mean. The transformed model fits the distribution better but remaining heavy tails and heteroscedasticity warrant caution. The sample represents people with valid recorded trips on a single survey day; trip frequency, unrecorded travel, seasonality, mode and purposes may influence distances. No causal direction is established; the two main household variables are measured between households and may be correlated with unobserved household characteristics. Household clustering is represented, but spatial correlation between households is not estimated. WLS with a person weight and household clustering is only a sensitivity analysis, not fully design-correct national inference. Small interaction cells also constrain power and standardisation may extrapolate across limited overlap.
+
+The findings are consistent with the expectation that denser residential environments are associated with shorter typical travel distances, while also supporting the literature's caution that density alone has limited explanatory power. Policy implications should be framed as motivation for further study with land-use mix, accessibility, income, travel-mode and residential selection information, not as a causal recommendation derived from this regression.
+
+```{r step-34}
+lrt_value<-function(y,a,b) lrt$p[lrt$outcome==y & lrt$reduced==a & lrt$full==b]
+d8<-filter(final_table,term=="density_8D8")
+audit<-tibble(metric=c("Analytic persons","Households","Null ICC (log1p)","Adjusted ICC (log1p M2 ML)","Density LRT log1p","Density LRT raw","Vehicles LRT log1p","Four-group interaction LRT","Eight-group interaction LRT","D8 REML beta","D8 shifted geometric percent","Bootstrap successful fits"),value=c(nrow(d),n_distinct(d$HOUSEID),metrics(models$log_trip_miles$Null)$ICC,metrics(models$log_trip_miles$M2)$ICC,lrt_value("log_trip_miles","M_vehicle","M2"),lrt_value("mean_trip_miles","M_vehicle","M2"),lrt_value("log_trip_miles","M1","M2"),lrt_value("log_trip_miles","M2_4","M3_4"),lrt_value("log_trip_miles","M2","M3_8"),d8$estimate,d8$pct_estimate,nrow(boot))); save_table(audit,"report_key_results")
+```
+
+## 9. Reflective statement — for the student to complete
+The assessment requires a personally justified proposed grade and a reflection on any AI use. This section is deliberately not a fabricated personal statement. Review the Glasgow marking descriptors, run and understand the notebook, and replace the prompts below with your own words before submission (the brief permits excluding the reflective statement from the word count).
+
+- **Self-assessed grade:** [Insert the grade you believe the work warrants and explain against the course learning outcomes.]
+- **Strengths:** [Explain the data management, unit definition, independent-observation issue, model specification, hypothesis testing, diagnostics and substantive interpretation that you can personally justify.]
+- **Limitations and improvements:** [Reflect on the raw-vs-log distinction, unobserved confounding, residual misspecification, survey design and interaction precision; state what you would improve.]
+- **AI acknowledgement:** ChatGPT was used to assist with restructuring the Python notebook and translating it to R, developing/annotating analysis code, statistical interpretation and checking outputs. [Describe how you personally checked the code and results, what you accepted or revised, and how the assistance affected your learning.]
+
+## References
+
+- Cervero, R. and Kockelman, K. (1997). Travel demand and the 3Ds: Density, diversity, and design. *Transportation Research Part D: Transport and Environment*, 2(3), 199–219. https://doi.org/10.1016/S1361-9209(97)00009-6
+- Ewing, R. and Cervero, R. (2010). Travel and the built environment: A meta-analysis. *Journal of the American Planning Association*, 76(3), 265–294. https://doi.org/10.1080/01944361003766766
+- Stevens, M.R. (2017). Does compact development make people drive less? *Journal of the American Planning Association*, 83(1), 7–18. https://doi.org/10.1080/01944363.2016.1240044
+- Federal Highway Administration (FHWA). (2022). *2022 NextGen National Household Travel Survey, Core Data, version 2.1*. https://nhts.ornl.gov/
+- Nakagawa, S. and Schielzeth, H. (2013). A general and simple method for obtaining R² from generalized linear mixed-effects models. *Methods in Ecology and Evolution*, 4(2), 133–142. https://doi.org/10.1111/j.2041-210x.2012.00261.x
+
+

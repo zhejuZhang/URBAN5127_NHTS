@@ -1,0 +1,11 @@
+stage,persons,households,excluded
+raw,16997,7893,NA
+adult,14423,7892,2574
+traveller,9100,6145,5323
+valid_distance,9088,6138,12
+density,9052,6113,36
+worker,9052,6113,0
+size,9052,6113,0
+vehicle,9052,6113,0
+day,9052,6113,0
+weight,9052,6113,0
