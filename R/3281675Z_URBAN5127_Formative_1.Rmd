@@ -10,7 +10,7 @@ knitr::opts_chunk$set(echo = FALSE)
 ```
 
 
-```{r, }
+```{r, message=FALSE, warning=FALSE, results='hide'}
 # install.packages("tidyverse")
 # install.packages("scales")
 # install.packages("ggplot2")
