@@ -1,0 +1,255 @@
+---
+title: "美国成年出行者居住地人口密度与平均每次出行距离"
+author: "3281675Z"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+---
+
+
+本文使用2022年美国NHTS数据，研究成年出行者居住地人口密度与个人平均每次出行距离的关联。分析单位为个人，个人嵌套于家庭。距离单位为英里。将三个必需CSV放在Rmd同目录或data/raw目录，安装代码所列R包后点击Knit。默认进行999次家庭Bootstrap。本文由Python Notebook移植，尚需在R环境运行核验。
+
+## 1. 引言、研究问题与假设
+人口密度是城市形态的重要特征。高密度可能通过目的地邻近性、步行和公共交通机会缩短出行距离，但密度并非唯一因素。Cervero与Kockelman（1997）提出密度、多样性和设计三个维度；Ewing与Cervero（2010）指出控制其他建成环境因素后密度解释力有限；Stevens（2017）亦提醒紧凑开发的关联幅度可能较小。
+
+研究问题：控制年龄、就业、家庭规模、调查日和车辆拥有量后，居住地人口密度与成年出行者平均每次出行距离有何关联？
+
+- H1：较高密度与较短的典型出行距离相关。
+- H2：车辆拥有量具有额外解释贡献。
+- H3：密度关联随车辆拥有量变化。
+
+横截面研究不能识别因果效应，也不代表所有成年人或长期出行行为。
+
+```{r step-2}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE, fig.width=8, fig.height=5)
+# install.packages(c("tidyverse","lme4","sandwich","lmtest","knitr","digest","rmarkdown"))
+library(tidyverse); library(lme4); library(sandwich); library(lmtest)
+SEED <- 5127; BOOT_B <- 999; set.seed(SEED)
+DATA_DIR <- NULL
+required <- c(person="perv2pub.csv",household="hhv2pub.csv",trip="tripv2pub.csv")
+optional <- c(long_distance="ldtv2pub.csv",vehicle="vehv2pub.csv")
+candidates <- if(is.null(DATA_DIR)) c(".","data/raw","raw","input") else DATA_DIR
+ok <- vapply(candidates,function(x) all(file.exists(file.path(x,required))),logical(1))
+stopifnot(any(ok)); DATA <- candidates[which(ok)[1]]
+OUT <- "outputs_URBAN5127_R"; dir.create(OUT,showWarnings=FALSE)
+save_table <- function(x,name,show=TRUE){write_csv(as_tibble(x),file.path(OUT,paste0(name,".csv"))); if(show) print(knitr::kable(x,digits=4))}
+fig <- function(p,name){ggsave(file.path(OUT,paste0(name,".png")),p,width=8,height=5,dpi=180); print(p)}
+theme_set(theme_minimal()); capture.output(sessionInfo(),file=file.path(OUT,"versions.txt"))
+```
+
+## 2. 数据与准备
+### 2.1 数据来源与关联检查
+使用2022 NextGen NHTS v2.1家庭、个人、行程表。其他两表仅登记。验证家庭、个人和行程主键唯一性及外键完整性，检查家庭属性一致性，原始编码以字符读取。
+
+```{r step-4}
+files <- c(required,optional[file.exists(file.path(DATA,optional))])
+raw <- lapply(files,function(f) read_csv(file.path(DATA,f),col_types=cols(.default=col_character()),show_col_types=FALSE))
+save_table(tibble(table=names(files),file=unname(files),rows=map_int(raw,nrow),columns=map_int(raw,ncol),sha256=map_chr(files,~digest::digest(file.path(DATA,.x),algo="sha256",file=TRUE))),"inventory")
+p <- raw$person; h <- raw$household; t <- raw$trip; key <- c("HOUSEID","PERSONID")
+check_key <- function(x,k) stopifnot(!anyNA(x[k]),!anyDuplicated(x[k]))
+check_key(p,key); check_key(h,"HOUSEID"); check_key(t,c(key,"TRIPID"))
+stopifnot(nrow(anti_join(t,p,by=key))==0,nrow(anti_join(p,h,by="HOUSEID"))==0)
+shared <- c("HTPPOPDN","HHSIZE","HHVEHCNT","TRAVDAY","STRATUMID")
+check <- left_join(select(p,HOUSEID,all_of(shared)),select(h,HOUSEID,all_of(shared)),by="HOUSEID",suffix=c("_p","_h"))
+checks <- tibble(variable=shared,mismatches=map_int(shared,~sum(is.na(check[[paste0(.x,"_p")]]) | is.na(check[[paste0(.x,"_h")]]) | check[[paste0(.x,"_p")]]!=check[[paste0(.x,"_h")]])))
+save_table(checks,"household_checks"); stopifnot(all(checks$mismatches==0))
+```
+
+### 2.2 因变量与筛选
+个人平均每次出行距离定义为 $Y_{ij}=\sum_k d_{ijk}/n_{ij}$。每位成年出行者贡献一个观测，而非每次行程贡献一个观测。筛选18岁及以上、有记录行程、全部距离有效且非负、密度和控制变量有效、权重为正的样本。保留零距离。八档密度D1–D8作为分类变量，避免假定等距；相邻两档合并为G1–G4用于交互。车辆分为0、1（参照）、2+；年龄中心化并加入平方项；就业、调查日作为分类变量，家庭规模为连续变量。因变量同时使用原始距离与 $\log(1+Y)$。
+
+```{r step-6}
+t <- mutate(t,miles=as.numeric(TRPMILES),valid=is.finite(miles)&miles>=0)
+a <- t |> group_by(across(all_of(key))) |> summarise(recorded_trips=n(),all_valid=all(valid),mean_trip_miles=mean(miles),.groups="drop")
+d <- left_join(p,a,by=key) |> mutate(recorded_trips=coalesce(recorded_trips,0L),age=as.numeric(R_AGE),hh_size=as.numeric(HHSIZE),vehicles=as.numeric(HHVEHCNT),person_weight=as.numeric(WTPERFIN))
+stopifnot(all(as.numeric(d$CNTTDTR)==d$recorded_trips))
+flow <- tibble(stage="raw",persons=nrow(d),households=n_distinct(d$HOUSEID))
+rules <- list(adult=quote(is.finite(age)&age>=18),traveller=quote(recorded_trips>0),valid_distance=quote(all_valid),density=quote(HTPPOPDN %in% sprintf("%02d",1:8)),worker=quote(WORKER %in% c("01","02")),size=quote(is.finite(hh_size)&hh_size>0),vehicle=quote(is.finite(vehicles)&vehicles>=0),day=quote(TRAVDAY %in% sprintf("%02d",1:7)),weight=quote(is.finite(person_weight)&person_weight>0))
+for(nm in names(rules)){d <- filter(d,!!rules[[nm]]); flow <- add_row(flow,stage=nm,persons=nrow(d),households=n_distinct(d$HOUSEID))}
+flow$excluded <- c(NA,-diff(flow$persons)); save_table(flow,"sample_flow")
+d <- d |> mutate(density_8=factor(paste0("D",as.integer(HTPPOPDN)),levels=paste0("D",1:8)),density_4=factor(paste0("G",ceiling(as.integer(HTPPOPDN)/2)),levels=paste0("G",1:4)),worker=factor(if_else(WORKER=="01","Worker","Non-worker"),levels=c("Non-worker","Worker")),car_group=factor(case_when(vehicles==0~"0",vehicles==1~"1",TRUE~"2+"),levels=c("1","0","2+")),survey_day=factor(TRAVDAY,levels=sprintf("%02d",1:7)),age_c=age-mean(age),log_trip_miles=log1p(mean_trip_miles)) |> select(all_of(key),recorded_trips,mean_trip_miles,log_trip_miles,density_8,density_4,age,age_c,worker,hh_size,vehicles,car_group,survey_day,person_weight,STRATUMID)
+stopifnot(!anyNA(d),!anyDuplicated(d[key]),all((d |> group_by(HOUSEID) |> summarise(across(c(density_8,car_group,hh_size),n_distinct)) |> select(-HOUSEID))==1))
+save_table(d,"analysis_data",FALSE)
+```
+
+原Notebook清洗结果为9052人、6113户；请核对本次运行样本流程表是否一致。
+
+## 3. 探索性分析
+### 3.1 单变量分析
+检查集中趋势、离散程度、偏态、极端值、分类变量比例及家庭聚类规模。
+
+```{r step-9}
+skewness <- function(x) mean((x-mean(x))^3)/mean((x-mean(x))^2)^1.5
+excess <- function(x) mean((x-mean(x))^4)/mean((x-mean(x))^2)^2-3
+num <- map_dfr(c("mean_trip_miles","log_trip_miles","age","hh_size","recorded_trips"),function(v){x<-d[[v]]; tibble(variable=v,n=length(x),mean=mean(x),sd=sd(x),min=min(x),p01=quantile(x,.01),p25=quantile(x,.25),median=median(x),p75=quantile(x,.75),p90=quantile(x,.9),p95=quantile(x,.95),p99=quantile(x,.99),max=max(x))})
+save_table(num,"numeric_summary")
+vars <- c("density_8","density_4","car_group","worker","survey_day")
+save_table(map_dfr(vars,function(v) d |> group_by(category=as.character(.data[[v]])) |> summarise(persons=n(),households=n_distinct(HOUSEID),weight_sum=sum(person_weight),.groups="drop") |> mutate(variable=v,sample_pct=100*persons/nrow(d),weighted_pct=100*weight_sum/sum(d$person_weight))),"categorical_summary")
+print(c(zeros=sum(d$mean_trip_miles==0),raw_skew=skewness(d$mean_trip_miles),log_skew=skewness(d$log_trip_miles)))
+cs <- count(d,HOUSEID,name="persons_per_household"); save_table(count(cs,persons_per_household,name="households") |> mutate(persons=persons_per_household*households),"household_size_distribution")
+q95 <- quantile(d$mean_trip_miles,.95)
+fig(ggplot(filter(d,mean_trip_miles<=q95),aes(mean_trip_miles))+geom_histogram(bins=40)+geom_vline(xintercept=median(d$mean_trip_miles),linetype=2),"01_raw_distribution")
+fig(ggplot(d,aes(log_trip_miles))+geom_histogram(bins=40),"01_log_distribution")
+save_table(semi_join(t,slice_max(d,mean_trip_miles,n=10,with_ties=FALSE),by=key) |> group_by(TRPTRANS) |> summarise(trips=n(),median_trip_miles=median(miles),max_trip_miles=max(miles),.groups="drop"),"upper_tail_mode_codes")
+```
+
+原Python结果均值18.24英里、中位数5.57英里，99%分位数285.37英里，最大2435.91英里，49个零值。右偏提示对数转换的必要性，但长距离不应自动视为错误。
+
+```{r step-11}
+desc <- setNames(lapply(vars,function(v){z<-d |> group_by(across(all_of(v))) |> summarise(persons=n(),households=n_distinct(HOUSEID),mean_miles=mean(mean_trip_miles),median_miles=median(mean_trip_miles),sd_miles=sd(mean_trip_miles),weighted_mean_miles=weighted.mean(mean_trip_miles,person_weight),.groups="drop"); save_table(z,paste0(v,"_descriptive")); z}),vars)
+for(v in c("density_8","density_4")) save_table(d |> group_by(across(all_of(c(v,"car_group")))) |> summarise(persons=n(),households=n_distinct(HOUSEID),mean_miles=mean(mean_trip_miles),median_miles=median(mean_trip_miles),.groups="drop"),paste0(v,"_cells"))
+fig(ggplot(pivot_longer(desc$density_8,c(mean_miles,median_miles,weighted_mean_miles)),aes(density_8,value,fill=name))+geom_col(position="dodge"),"02_density_summary")
+fig(ggplot(d,aes(density_8,log_trip_miles))+geom_boxplot(outlier.size=.5),"03_density_boxplot")
+ageprofile <- d |> mutate(age_band=cut(age,c(17,25,35,45,55,65,75,100))) |> group_by(age_band) |> summarise(age=mean(age),log_trip_miles=mean(log_trip_miles),.groups="drop")
+fig(ggplot(d,aes(age,log_trip_miles))+geom_point(alpha=.1)+geom_line(data=ageprofile,colour="red")+geom_point(data=ageprofile,colour="red"),"04_age")
+fig(ggplot(count(d,density_4,car_group),aes(car_group,density_4,fill=n))+geom_tile()+geom_text(aes(label=n)),"04_interaction_cells")
+```
+
+### 3.2 双变量分析解释
+高密度组的中位数通常较低，均值受到长尾影响。年龄关系可能非线性，密度与车辆交叉单元样本量不均，因此需进一步回归及交互检验。
+
+## 4. 回归策略
+### 4.1 家庭随机截距模型
+同一家庭成员共享密度、车辆及其他特征，独立性假设不成立。采用 $Y_{ij}=X_{ij}\beta+u_j+\epsilon_{ij}$，其中家庭随机截距与个体残差方差分别为 $\tau^2$ 与 $\sigma^2$。ICC为 $\tau^2/(\tau^2+\sigma^2)$。
+
+### 4.2 模型序列
+Null仅截距；M0加入控制变量；M1加入八档密度；M2加入车辆；M_vehicle仅控制变量与车辆；M2_4使用四档密度；M3_4和M3_8分别加入四档及八档密度与车辆交互。两种因变量分别拟合，固定效应比较使用ML。
+
+```{r step-14}
+controls <- "age_c + I(age_c^2) + worker + hh_size + survey_day"
+rhs <- c(Null="1",M0=controls,M1=paste(controls,"+ density_8"),M2=paste(controls,"+ density_8 + car_group"),M2_4=paste(controls,"+ density_4 + car_group"),M3_4=paste(controls,"+ density_4 * car_group"),M3_8=paste(controls,"+ density_8 * car_group"),M_vehicle=paste(controls,"+ car_group"))
+ys <- c("mean_trip_miles","log_trip_miles")
+fit <- function(data,y,name,reml=FALSE){lmer(as.formula(paste(y,"~",rhs[[name]],"+ (1|HOUSEID)")),data=data,REML=reml,control=lmerControl(optimizer="bobyqa",optCtrl=list(maxfun=200000)))}
+metrics <- function(r){vu<-as.numeric(VarCorr(r)$HOUSEID[1,1]); ve<-sigma(r)^2; tibble(n=nobs(r),converged=is.null(r@optinfo$conv$lme4$messages)&&isTRUE(r@optinfo$conv$opt==0),singular=isSingular(r),household_var=vu,residual_var=ve,ICC=vu/(vu+ve),AIC=if(isREML(r)) NA_real_ else AIC(r),BIC=if(isREML(r)) NA_real_ else BIC(r),logLik=as.numeric(logLik(r)))}
+models <- setNames(lapply(ys,function(y) setNames(lapply(names(rhs),function(nm) fit(d,y,nm)),names(rhs))),ys)
+fit_table <- map_dfr(ys,function(y) map_dfr(names(rhs),function(nm) bind_cols(tibble(outcome=y,model=nm),metrics(models[[y]][[nm]]))))
+save_table(fit_table,"model_fit"); stopifnot(all(fit_table$converged),all(fit_table$n==nrow(d)))
+```
+
+### 4.3 联合检验与模型选择
+同一响应和样本的嵌套ML模型采用似然比检验，统计量为两倍对数似然差，自由度为固定效应参数数量差。结合AIC、BIC、诊断与理论选择模型，不跨响应尺度直接比较AIC。
+
+```{r step-16}
+coef_mixed <- function(r){b<-fixef(r); se<-sqrt(diag(vcov(r))); tibble(term=names(b),estimate=unname(b),SE=unname(se),p=2*pnorm(-abs(b/se)),lower=b-1.96*se,upper=b+1.96*se)}
+coeff <- map_dfr(ys,function(y) map_dfr(names(rhs),function(nm) mutate(coef_mixed(models[[y]][[nm]]),outcome=y,model=nm)))
+pairs <- list(c("Null","M0"),c("M0","M1"),c("M1","M2"),c("M2_4","M3_4"),c("M2","M3_8"),c("M_vehicle","M2"),c("M_vehicle","M2_4"),c("M2_4","M2"))
+lrt <- map_dfr(ys,function(y) map_dfr(pairs,function(ab){a<-models[[y]][[ab[1]]]; z<-models[[y]][[ab[2]]]; lr<-2*as.numeric(logLik(z)-logLik(a)); df<-length(fixef(z))-length(fixef(a)); tibble(outcome=y,reduced=ab[1],full=ab[2],LR=lr,df=df,p=if(lr>=-1e-5) pchisq(max(0,lr),df,lower.tail=FALSE) else NA_real_)}))
+save_table(lrt,"nested_tests"); save_table(coeff,"coefficients",FALSE)
+```
+
+原Python结果：原始尺度空模型ICC约0.814，对数尺度约0.604，调整后对数M2约0.574。对数尺度密度及车辆联合检验支持关联，交互证据不足；原始距离尺度密度证据较弱。以本次R输出为准。
+
+### 4.4 模型设定检验
+比较有无年龄平方项的M2，并使用家庭聚类稳健OLS作为替代估计，联合检验密度、车辆及交互系数。
+
+```{r step-19}
+age_linear <- update(models$log_trip_miles$M2,.~.-I(age_c^2))
+lr_age <- 2*as.numeric(logLik(models$log_trip_miles$M2)-logLik(age_linear)); save_table(tibble(LR=lr_age,df=1,p=pchisq(max(0,lr_age),1,lower.tail=FALSE)),"age_specification")
+cluster_fit <- function(data,y,nm,weighted=FALSE){f<-as.formula(paste(y,"~",rhs[[nm]])); r<-if(weighted) lm(f,data=data,weights=person_weight) else lm(f,data=data); V<-vcovCL(r,cluster=data$HOUSEID,type="HC1",cadjust=TRUE); list(r=r,V=V,df=n_distinct(data$HOUSEID)-1)}
+cluster_coef <- function(o){b<-coef(o$r); se<-sqrt(diag(o$V)); q<-qt(.975,o$df); tibble(term=names(b),estimate=unname(b),SE=unname(se),p=2*pt(-abs(b/se),o$df),lower=b-q*se,upper=b+q*se)}
+ols <- setNames(lapply(ys,function(y) setNames(lapply(c("M2","M2_4","M3_4","M3_8"),function(nm) cluster_fit(d,y,nm)),c("M2","M2_4","M3_4","M3_8"))),ys)
+rows<-list(); blocks<-list()
+for(y in ys) for(nm in names(ols[[y]])){o<-ols[[y]][[nm]]; z<-cluster_coef(o); rows[[length(rows)+1]]<-mutate(z,outcome=y,model=nm,OLS_SE=sqrt(diag(vcov(o$r)))); terms<-z$term; ids<-list(density=which(grepl("density_",terms)&!grepl(":",terms)),vehicles=which(grepl("car_group",terms)&!grepl(":",terms)),interaction=which(grepl(":",terms))); for(bl in names(ids)){j<-ids[[bl]]; if(!length(j)||(startsWith(nm,"M3")&&bl!="interaction")) next; beta<-coef(o$r)[j]; Fv<-as.numeric(crossprod(beta,solve(o$V[j,j,drop=FALSE],beta)))/length(j); blocks[[length(blocks)+1]]<-tibble(outcome=y,model=nm,block=bl,F=Fv,df_num=length(j),df_denom=o$df,p=pf(Fv,length(j),o$df,lower.tail=FALSE))}}
+save_table(bind_rows(rows),"ols_comparison",FALSE); save_table(bind_rows(blocks),"cluster_robust_joint_tests")
+```
+
+原Python结果支持年龄非线性和对数尺度密度关联，交互项联合检验不显著。聚类稳健OLS与随机截距模型假设不同，结果一致可增强稳健性，但不能证明因果。
+
+## 5. 模型诊断
+检查条件残差、边际残差、随机截距BLUP的Q-Q图、残差与拟合值、尺度位置图、VIF、矩阵秩、协方差及Hessian。计算边际与条件R²；OLS的BP和Cook距离仅作筛查。
+
+```{r step-22}
+diag_rows<-list(); r2<-list(); residual_groups<-list()
+for(y in ys) for(nm in names(rhs)){r<-models[[y]][[nm]]; X<-getME(r,"X"); fixed<-as.vector(X%*%fixef(r)); m<-metrics(r); vf<-var(fixed); den<-vf+m$household_var+m$residual_var; r2[[length(r2)+1]]<-tibble(outcome=y,model=nm,marginal_R2=vf/den,conditional_R2=(vf+m$household_var)/den); if(nm!="M2") next
+ cond<-residuals(r); marginal<-model.response(model.frame(r))-fixed; re<-ranef(r)$HOUSEID[,1]; fitted<-fitted(r); o<-ols[[y]]$M2$r; xx<-model.matrix(o); vif<-sapply(2:ncol(xx),function(j) 1/(1-summary(lm(xx[,j]~xx[,-c(1,j),drop=FALSE]))$r.squared)); save_table(tibble(term=colnames(xx)[-1],VIF=vif),paste0(y,"_vif")); H<-r@optinfo$derivs$Hessian
+ diag_rows[[length(diag_rows)+1]]<-tibble(outcome=y,rank=qr(X)$rank,columns=ncol(X),conditional_skew=skewness(cond),conditional_excess_kurtosis=excess(cond),marginal_skew=skewness(marginal),marginal_excess_kurtosis=excess(marginal),BLUP_skew=skewness(re),max_predictor_VIF=max(vif),min_cov_eigenvalue=min(eigen(as.matrix(vcov(r)),symmetric=TRUE)$values),min_deviance_hessian_eigenvalue=if(is.null(H)) NA_real_ else min(eigen(H,symmetric=TRUE)$values),OLS_BP_p_screen=bptest(o)$p.value,OLS_Cook_flags=sum(cooks.distance(o)>4/nrow(d)))
+ residual_groups[[length(residual_groups)+1]]<-mutate(d,conditional=cond,marginal=marginal) |> group_by(density_8,car_group) |> summarise(n=n(),conditional_sd=sd(conditional),marginal_sd=sd(marginal),.groups="drop") |> mutate(outcome=y)
+ draw<-function(){op<-par(mfrow=c(2,3)); on.exit(par(op)); plot(fitted,cond,pch=16,cex=.35); abline(h=0); qqnorm(cond,main="Conditional residual Q-Q"); qqline(cond); qqnorm(re,main="Household BLUP Q-Q"); qqline(re); plot(fixed,marginal,pch=16,cex=.35); abline(h=0); qqnorm(marginal,main="Marginal residual Q-Q"); qqline(marginal); plot(fitted,sqrt(abs(cond)/sigma(r)),pch=16,cex=.35,ylab="Scale-location")}; png(file.path(OUT,paste0("05_diagnostics_",y,".png")),width=1400,height=850); draw(); dev.off(); draw()
+}
+save_table(bind_rows(diag_rows),"extended_diagnostics"); save_table(bind_rows(r2),"multilevel_r2"); save_table(bind_rows(residual_groups),"residual_group_sd",FALSE)
+```
+
+原始尺度残差严重右偏且重尾，对数转换改善但仍存在非正态和异方差。BLUP并非直接观测的随机效应；其Q-Q图仅作诊断。R的Hessian针对剖面偏差参数，与Python完整参数Hessian不可直接比较。
+
+## 6. 主要结果
+### 6.1 最终REML模型
+选择八档密度加性对数M2。分类系数的 $100[\exp(\beta)-1]$ 表示距离加1后的几何均值相对变化，而非原始距离算术均值变化。
+
+```{r step-25}
+final <- fit(d,"log_trip_miles","M2",TRUE); stopifnot(metrics(final)$converged); print(summary(final)); print(metrics(final))
+final_table <- coef_mixed(final) |> mutate(across(c(estimate,lower,upper),~if_else(grepl("^(density_|car_group|worker|survey_day)",term),100*expm1(.x),NA_real_),.names="pct_{.col}"))
+save_table(final_table,"final_coefficients")
+fig(ggplot(filter(final_table,startsWith(term,"density_8")),aes(estimate,term))+geom_vline(xintercept=0,linetype=2)+geom_point()+geom_errorbar(aes(xmin=lower,xmax=upper),orientation="y",width=.15),"06_final_density_forest")
+save_table(filter(coeff,outcome=="log_trip_miles",model %in% c("M1","M2"),startsWith(term,"density_8")) |> select(term,model,estimate) |> pivot_wider(names_from=model,values_from=estimate),"density_vehicle_adjustment")
+```
+
+原Python D8相对D1系数约−0.655，95%区间约−0.822至−0.487。车辆调整可能改变密度系数，但不能据此证明中介作用。请以R重新拟合的系数及区间为准。
+
+### 6.2 标准化预测与交互
+将每个人依次设定为各密度类别，保持其他协变量观测分布，平均固定效应设计矩阵并用协方差计算95%区间。反变换后的几何尺度与依赖正态假设的算术预测应区分。
+
+```{r step-28}
+adjusted <- function(r,data,settings,y,nm){b<-fixef(r); V<-as.matrix(vcov(r)); m<-metrics(r); map_dfr(seq_len(nrow(settings)),function(i){nd<-data; for(v in names(settings)) nd[[v]]<-factor(rep(as.character(settings[[v]][i]),nrow(nd)),levels=levels(data[[v]])); X<-model.matrix(delete.response(terms(lme4::nobars(formula(r)))),nd,contrasts.arg=attr(getME(r,"X"),"contrasts"))[,names(b),drop=FALSE]; x<-colMeans(X); mu<-sum(x*b); se<-sqrt(as.numeric(t(x)%*%V%*%x)); bind_cols(settings[i,,drop=FALSE],tibble(outcome=y,model=nm,estimate=mu,lower=mu-1.96*se,upper=mu+1.96*se,shifted_geometric_miles=if(y=="log_trip_miles") expm1(mu) else NA_real_,model_arithmetic_miles=if(y=="log_trip_miles") mean(expm1(X%*%b+(m$household_var+m$residual_var)/2)) else mu))})}
+pred<-adjusted(final,d,tibble(density_8=levels(d$density_8)),"log_trip_miles","M2_REML"); save_table(pred,"adjusted_density_main")
+fig(ggplot(pred,aes(density_8,estimate,group=1))+geom_line()+geom_point()+geom_errorbar(aes(ymin=lower,ymax=upper),width=.1),"07_adjusted_density")
+interaction<-map_dfr(ys,function(y) adjusted(models[[y]]$M3_4,d,expand_grid(density_4=levels(d$density_4),car_group=levels(d$car_group)),y,"M3_4_ML")); save_table(interaction,"adjusted_interaction")
+fig(ggplot(filter(interaction,outcome=="log_trip_miles"),aes(density_4,estimate,colour=car_group,group=car_group))+geom_line()+geom_point()+geom_errorbar(aes(ymin=lower,ymax=upper),width=.1),"08_density_vehicle_interaction")
+save_table(map_dfr(ys,function(y) adjusted(models[[y]]$M2_4,d,tibble(density_4=levels(d$density_4)),y,"M2_4")),"adjusted_four_density",FALSE)
+```
+
+原Python标准化预测总体随密度上升而下降，交互证据不足。
+
+## 7. 稳健性分析
+比较删除上尾0.5%、1%、2%，删除边际残差平方最大的10户、家庭聚类OLS、加权回归及每户随机保留一人的结果。加权回归并非完整复杂抽样设计推断。
+
+```{r step-30}
+rows<-list(); fits<-list(); influence<-list(); set.seed(SEED); one<-d[sample.int(nrow(d)),] |> distinct(HOUSEID,.keep_all=TRUE)
+for(y in ys){base<-models[[y]]$M2; rows[[length(rows)+1]]<-mutate(coef_mixed(base),outcome=y,scenario="full",method="MixedLM",n=nrow(d)); screen<-mutate(d,sq=(model.response(model.frame(base))-getME(base,"X")%*%fixef(base))^2) |> group_by(HOUSEID) |> summarise(mean_squared_marginal_residual=mean(sq),.groups="drop") |> slice_max(mean_squared_marginal_residual,n=10,with_ties=FALSE); influence[[length(influence)+1]]<-mutate(screen,outcome=y)
+ scenarios<-setNames(lapply(c(.5,1,2),function(q) filter(d,mean_trip_miles<=quantile(d$mean_trip_miles,1-q/100))),paste0("exclude_top_",c(.5,1,2),"pct")); scenarios$exclude_10_screened_households<-filter(d,!HOUSEID %in% screen$HOUSEID)
+ for(nm in names(scenarios)){r<-fit(scenarios[[nm]],y,"M2"); m<-metrics(r); fits[[length(fits)+1]]<-mutate(m,outcome=y,scenario=nm); if(m$converged) rows[[length(rows)+1]]<-mutate(coef_mixed(r),outcome=y,scenario=nm,method="MixedLM",n=nobs(r))}
+ for(nm in c("full","weighted_full","one_per_household")){sub<-if(nm=="one_per_household") one else d; o<-cluster_fit(sub,y,"M2",nm=="weighted_full"); rows[[length(rows)+1]]<-mutate(cluster_coef(o),outcome=y,scenario=nm,method=if(nm=="weighted_full") "WLS" else "cluster OLS",n=nrow(sub))}}
+sens2<-bind_rows(rows); save_table(sens2,"sensitivity_coefficients",FALSE); save_table(bind_rows(fits),"sensitivity_mixed_fit"); save_table(bind_rows(influence),"household_influence_screen",FALSE)
+z<-filter(sens2,outcome=="log_trip_miles",term=="density_8D8") |> mutate(scenario_method=paste(method,scenario,sep=" / ")); print(knitr::kable(z)); fig(ggplot(z,aes(estimate,scenario_method))+geom_vline(xintercept=0,linetype=2)+geom_point()+geom_errorbar(aes(xmin=lower,xmax=upper),orientation="y",width=.15),"09_sensitivity_D8")
+```
+
+原Python敏感性分析中D8对数系数保持负向。进一步按家庭整体重抽样999次，重复抽中的家庭视为独立复制，保留家庭内部结构。使用随机截距ML剖面似然加速，先与完整样本lme4结果核验。
+
+```{r step-32}
+base<-models$log_trip_miles$M2; X<-getME(base,"X"); Y<-model.response(model.frame(base)); g<-as.integer(factor(d$HOUSEID)); G<-max(g); K<-ncol(X); sizes<-tabulate(g); SX<-rowsum(X,g,reorder=TRUE); SY<-as.vector(rowsum(Y,g,reorder=TRUE)); XX<-matrix(0,G,K*K); XY<-rowsum(X*Y,g,reorder=TRUE); YY<-as.vector(rowsum(Y^2,g,reorder=TRUE))
+for(j in seq_len(K)) for(k in seq_len(K)) XX[,j+(k-1)*K]<-rowsum(X[,j]*X[,k],g,reorder=TRUE)[,1]
+profile_ml<-function(counts){N<-sum(counts*sizes); A0<-matrix(crossprod(counts,XX),K,K); B0<-as.vector(crossprod(counts,XY)); C0<-sum(counts*YY); evaluate<-function(lam,details=FALSE){w<-counts*lam/(1+lam*sizes); A<-A0-crossprod(SX,SX*w); B<-B0-as.vector(crossprod(SX,SY*w)); C<-C0-sum(w*SY^2); beta<-tryCatch(solve(A,B),error=function(e) rep(NA_real_,K)); rss<-C-sum(B*beta); if(!is.finite(rss)||rss<=0) return(if(details) NULL else Inf); s2<-rss/N; nll<-.5*(N*(log(2*pi*s2)+1)+sum(counts*log1p(lam*sizes))); if(details) list(beta=beta,logLik=-nll,vu=lam*s2,ve=s2) else nll}; opt<-optimize(function(z)evaluate(exp(z)),c(-15,15),tol=1e-7); lam<-exp(opt$minimum); if(evaluate(0)<evaluate(lam)) lam<-0; evaluate(lam,TRUE)}
+benchmark<-profile_ml(rep(1,G)); stopifnot(max(abs(benchmark$beta-fixef(base)))<.002,abs(benchmark$logLik-as.numeric(logLik(base)))<.02)
+set.seed(SEED); draws<-vector("list",BOOT_B); failures<-list()
+for(j in seq_len(BOOT_B)){res<-tryCatch(profile_ml(tabulate(sample.int(G,G,replace=TRUE),nbins=G)),error=function(e) NULL); if(is.null(res)||any(!is.finite(res$beta))) failures[[length(failures)+1]]<-tibble(replicate=j,error="Failed profile fit") else draws[[j]]<-as_tibble_row(setNames(res$beta,colnames(X))) |> mutate(replicate=j); if(j%%100==0) message(j,"/",BOOT_B)}
+boot<-bind_rows(draws); stopifnot(nrow(boot)>=max(20,.8*BOOT_B)); save_table(boot,"bootstrap_draws",FALSE); save_table(bind_rows(tibble(replicate=integer(),error=character()),bind_rows(failures)),"bootstrap_failures",FALSE)
+intervals<-map_dfr(colnames(X),function(v) tibble(term=v,bootstrap_lower=quantile(boot[[v]],.025),bootstrap_upper=quantile(boot[[v]],.975),successful=nrow(boot))); save_table(intervals,"bootstrap_intervals")
+```
+
+## 8. 结论与局限
+原Python结果表明较高密度与较短的典型出行距离存在调整后负关联，车辆拥有量具有额外解释贡献，但交互作用缺乏充分证据。家庭相关性较强，必须处理聚类。原始距离尺度证据较弱，不能将对数结果解释为算术均值差异。残差异方差、遗漏混杂、居住自选择、空间相关、单日调查、样本选择及复杂抽样设计均限制推断。政策含义应作为进一步研究动机，而非因果结论。Bootstrap区间为逐项区间，未进行多重比较校正。
+
+```{r step-34}
+lrt_value<-function(y,a,b) lrt$p[lrt$outcome==y & lrt$reduced==a & lrt$full==b]
+d8<-filter(final_table,term=="density_8D8")
+audit<-tibble(metric=c("Analytic persons","Households","Null ICC (log1p)","Adjusted ICC (log1p M2 ML)","Density LRT log1p","Density LRT raw","Vehicles LRT log1p","Four-group interaction LRT","Eight-group interaction LRT","D8 REML beta","D8 shifted geometric percent","Bootstrap successful fits"),value=c(nrow(d),n_distinct(d$HOUSEID),metrics(models$log_trip_miles$Null)$ICC,metrics(models$log_trip_miles$M2)$ICC,lrt_value("log_trip_miles","M_vehicle","M2"),lrt_value("mean_trip_miles","M_vehicle","M2"),lrt_value("log_trip_miles","M1","M2"),lrt_value("log_trip_miles","M2_4","M3_4"),lrt_value("log_trip_miles","M2","M3_8"),d8$estimate,d8$pct_estimate,nrow(boot))); save_table(audit,"report_key_results")
+```
+
+## 9. 个人反思（学生自行完成）
+- 自评成绩及依据：[填写]
+- 分析优势及学习收获：[填写]
+- 局限与改进：[填写]
+- AI使用说明：ChatGPT辅助Python至R代码移植、结构组织与统计解释；请补充本人核验过程及实际使用情况。
+
+## 参考文献
+
+
+- Cervero, R. and Kockelman, K. (1997). Travel demand and the 3Ds: Density, diversity, and design. *Transportation Research Part D: Transport and Environment*, 2(3), 199–219. https://doi.org/10.1016/S1361-9209(97)00009-6
+- Ewing, R. and Cervero, R. (2010). Travel and the built environment: A meta-analysis. *Journal of the American Planning Association*, 76(3), 265–294. https://doi.org/10.1080/01944361003766766
+- Stevens, M.R. (2017). Does compact development make people drive less? *Journal of the American Planning Association*, 83(1), 7–18. https://doi.org/10.1080/01944363.2016.1240044
+- Federal Highway Administration (FHWA). (2022). *2022 NextGen National Household Travel Survey, Core Data, version 2.1*. https://nhts.ornl.gov/
+- Nakagawa, S. and Schielzeth, H. (2013). A general and simple method for obtaining R² from generalized linear mixed-effects models. *Methods in Ecology and Evolution*, 4(2), 133–142. https://doi.org/10.1111/j.2041-210x.2012.00261.x
+
+

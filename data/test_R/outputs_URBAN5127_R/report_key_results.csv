@@ -1,0 +1,13 @@
+metric,value
+Analytic persons,9052
+Households,6113
+Null ICC (log1p),0.6035654665668898
+Adjusted ICC (log1p M2 ML),0.5743665486628895
+Density LRT log1p,3.0040885008569145e-38
+Density LRT raw,0.3810739721832666
+Vehicles LRT log1p,1.476371360410809e-29
+Four-group interaction LRT,0.31123347626681824
+Eight-group interaction LRT,0.34831089070754195
+D8 REML beta,-0.6546142683676235
+D8 shifted geometric percent,-48.035753352965145
+Bootstrap successful fits,999
